@@ -1,0 +1,108 @@
+#!/bin/bash
+
+###################################################################
+# PURPOSE:
+#       Provide temporary administrative privileges to a user.
+#       Time limit is set for 2 hours.
+# NOTES:
+#       Author: Jason Darling
+#      Version: 1.1.3
+#   Date [YMD]: 2026.09.08
+#   Edit [YMD]: 2026.10.02
+###################################################################
+
+# SETUP LOCAL LOGGING FOR INTUNE TROUBLESHOOTING
+LOG_FILE="/private/var/log/MakeMeAdmin.log"
+exec > >(tee -ia "$LOG_FILE") 2>&1
+
+echo "=========================================================================="
+echo "Starting User Elevation Script: $(date)"
+echo "=========================================================================="
+echo "Temporary Admin Request initiated by user action."
+
+expireHours=2
+
+# 1. Get the current logged-in GUI user reliably
+currentUser=$(scutil <<< "show State:/Users/ConsoleUser" | awk -F': ' '/Name :/ { print $2 }' | xargs)
+
+if [ -z "$currentUser" ] || [ "$currentUser" = "loginwindow" ]; then
+    echo "No GUI user logged in. Exiting."
+    exit 1
+fi
+
+echo "Target user for temporary admin: $currentUser"
+
+# 2. Grant admin privileges immediately
+/usr/bin/dscl . -append /Groups/admin GroupMembership "$currentUser"
+echo "Admin rights granted to $currentUser."
+
+# 3. Notify the user via standard macOS banner
+userUID=$(id -u "$currentUser")
+if [ -n "$userUID" ]; then
+    launchctl asuser "$userUID" osascript -e "display notification \"You now have administrative rights for $expireHours hours.\" with title \"Company Portal\""
+fi
+
+# 4. Configure automatic demotion worker via highly robust nohup system fork
+# This decouples execution entirely from launchd timing limits and system sleep traps.
+(
+    # Allow parent script a split second to finish exiting cleanly
+    sleep 2
+
+    dummyApp="/Applications/MakeMeAdmin.app"
+    scriptPath="/private/var/db/demote_$currentUser.sh"
+
+    rm -f "$scriptPath"
+
+    # A. Generate the structured cleanup shell script
+    cat << 'EOF' > "$scriptPath"
+#!/bin/bash
+
+# Custom delay function that checks actual elapsed system time rather than trusting sleep threads
+START_TIME=$(date +%s)
+while true; do
+    CURRENT_TIME=$(date +%s)
+    ELAPSED=$((CURRENT_TIME - START_TIME))
+    if [ "$ELAPSED" -ge "EXPIRE_SECONDS_PLACEHOLDER" ]; then
+        break
+    fi
+    # Sleep in small, highly resilient 60-second chunks to survive system wake/sleep cycles
+    sleep 60
+done
+
+exec > >(tee -ia "/private/var/log/MakeMeAdmin.log") 2>&1
+echo "=========================================================================="
+echo "Executing Automatic Demotion Worker: $(date)"
+
+echo "Removing TARGET_USER_PLACEHOLDER from admin group..."
+/usr/bin/dscl . -delete /Groups/admin GroupMembership "TARGET_USER_PLACEHOLDER"
+
+echo "Purging dummy app bundle framework..."
+/bin/rm -rf "DUMMY_APP_PLACEHOLDER"
+
+echo "Forgetting package database history receipt..."
+/usr/sbin/pkgutil --forget com.jbs4bmx.tempadmin 2>/dev/null
+
+echo "Self-cleaning structural file traces..."
+/bin/rm -f "$0"
+echo "Demotion execution window complete."
+echo "=========================================================================="
+EOF
+
+    # B. Inject the variables securely into the execution script
+    intervalSeconds=$((expireHours * 3600))
+    sed -i '' "s|EXPIRE_SECONDS_PLACEHOLDER|$intervalSeconds|g" "$scriptPath"
+    sed -i '' "s|TARGET_USER_PLACEHOLDER|$currentUser|g" "$scriptPath"
+    sed -i '' "s|DUMMY_APP_PLACEHOLDER|$dummyApp|g" "$scriptPath"
+
+    chmod 700 "$scriptPath"
+    chown root:wheel "$scriptPath"
+
+    # C. Run the script completely out-of-band using nohup
+    # This guarantees the background loop survives even if the terminal window closes.
+    /usr/bin/nohup "$scriptPath" >/dev/null 2>&1 &
+
+    echo "$(date +"%b %d %H:%M:%S") [INFO] Demotion engine successfully spawned out-of-band via nohup tracking daemon." >> "$LOG_FILE"
+) &
+
+echo "Demotion task scheduled to run in $expireHours hours."
+exit 0
